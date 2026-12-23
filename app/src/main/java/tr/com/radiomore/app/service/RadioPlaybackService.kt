@@ -140,6 +140,15 @@ class RadioPlaybackService : MediaLibraryService() {
                 LibraryResult.ofItemList(ImmutableList.of(buildLiveMediaItem()), params)
             )
         }
+
+        // Android Auto listeden seçim ve sesli komutta yalnızca kimlik veya arama metni gönderir;
+        // her istek canlı yayına çevrilir.
+        override fun onAddMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: List<MediaItem>
+        ): ListenableFuture<List<MediaItem>> =
+            Futures.immediateFuture(listOf(buildLiveMediaItem()))
     }
 
     @OptIn(UnstableApi::class)
