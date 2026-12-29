@@ -83,7 +83,7 @@ internal enum class SessionTheme(
 internal fun rgba(r: Int, g: Int, b: Int, a: Float) = Color(r / 255f, g / 255f, b / 255f, a)
 
 /** detectThemeFromPlaylist karşılığı: ara jeneriklerde mevcut tema korunur. */
-internal fun detectTheme(playlist: String, active: SessionTheme, hour: Int): SessionTheme {
+internal fun detectTheme(playlist: String, active: SessionTheme, nocturnalNow: Boolean): SessionTheme {
     val p = playlist.lowercase(Locale.ROOT)
     return when {
         listOf("spice", "teaser", "intro", "outro").any { it in p } -> active
@@ -91,7 +91,7 @@ internal fun detectTheme(playlist: String, active: SessionTheme, hour: Int): Ses
         "rock" in p -> SessionTheme.Rock
         "jazz" in p -> SessionTheme.Jazz
         "nocturnal" in p -> SessionTheme.Nocturnal
-        hour < 7 -> SessionTheme.Nocturnal
+        nocturnalNow -> SessionTheme.Nocturnal
         else -> SessionTheme.General
     }
 }
@@ -102,8 +102,8 @@ internal data class Show(val title: String, val time: String) {
 
 internal data class ScheduleDay(val key: String, val name: String, val shows: List<Show>)
 
-/** Pazartesiden başlar; indeks = DayOfWeek.value - 1. */
-internal val WeeklySchedule = listOf(
+/** AzuraCast'ten akış gelene kadar gösterilir. Pazartesiden başlar; indeks = DayOfWeek.value - 1. */
+internal val DefaultWeeklySchedule = listOf(
     ScheduleDay("Mon", "Monday", listOf(Show("Blues Session", "18:00 — 20:30"), Show("Rock Session", "22:00 — 00:00"))),
     ScheduleDay("Tue", "Tuesday", listOf(Show("Rock Session", "18:00 — 20:30"), Show("Jazz Session", "22:00 — 00:00"))),
     ScheduleDay("Wed", "Wednesday", listOf(Show("Blues Session", "20:00 — 23:00"))),
@@ -113,9 +113,10 @@ internal val WeeklySchedule = listOf(
     ScheduleDay("Sun", "Sunday", listOf(Show("Jazz Session", "08:00 — 11:00")))
 )
 
-internal data class IstanbulTime(val dayIndex: Int, val hour: Int)
+/** time: "HH:mm" */
+internal data class IstanbulTime(val dayIndex: Int, val time: String)
 
 internal fun istanbulNow(): IstanbulTime {
     val now = ZonedDateTime.now(ZoneId.of("Europe/Istanbul"))
-    return IstanbulTime(now.dayOfWeek.value - 1, now.hour)
+    return IstanbulTime(now.dayOfWeek.value - 1, "%02d:%02d".format(Locale.ROOT, now.hour, now.minute))
 }

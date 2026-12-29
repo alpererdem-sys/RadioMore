@@ -180,7 +180,9 @@ fun PlayerScreen(
         }
     }
     var theme by rememberSaveable { mutableStateOf(SessionTheme.General) }
-    LaunchedEffect(playlistName, now.hour) { theme = detectTheme(playlistName, theme, now.hour) }
+    val schedule = rememberSchedule()
+    val nocturnalNow = schedule.isNocturnalAt(now.time)
+    LaunchedEffect(playlistName, nocturnalNow) { theme = detectTheme(playlistName, theme, nocturnalNow) }
 
     val album = rememberAlbum(title, artist)
     val artwork = rememberArtwork(artworkUrl)
@@ -201,7 +203,7 @@ fun PlayerScreen(
                 playback = playback,
                 connectionFailed = connectionFailed,
                 volume = volume,
-                now = now,
+                today = schedule.days[now.dayIndex],
                 onTogglePlayPause = onTogglePlayPause,
                 onVolumeChange = onVolumeChange,
                 onOpenSchedule = { drawerOpen = true }
@@ -217,6 +219,7 @@ fun PlayerScreen(
             )
             ScheduleDrawer(
                 theme = theme,
+                schedule = schedule,
                 todayIndex = now.dayIndex,
                 onClose = { drawerOpen = false },
                 modifier = Modifier
@@ -252,7 +255,7 @@ private fun PlayerPage(
     playback: PlaybackVisual,
     connectionFailed: Boolean,
     volume: Int,
-    now: IstanbulTime,
+    today: ScheduleDay,
     onTogglePlayPause: () -> Unit,
     onVolumeChange: (Int) -> Unit,
     onOpenSchedule: () -> Unit
@@ -285,7 +288,7 @@ private fun PlayerPage(
                     onTogglePlayPause, onVolumeChange
                 )
             }
-            Footer(theme, now, wide, insets.calculateBottomPadding(), onOpenSchedule)
+            Footer(theme, today, wide, insets.calculateBottomPadding(), onOpenSchedule)
         }
     }
 }
@@ -822,12 +825,11 @@ private fun ColumnScope.StatusToast(playback: PlaybackVisual, connectionFailed: 
 @Composable
 private fun Footer(
     theme: SessionTheme,
-    now: IstanbulTime,
+    today: ScheduleDay,
     wide: Boolean,
     bottomInset: Dp,
     onOpenSchedule: () -> Unit
 ) {
-    val today = WeeklySchedule[now.dayIndex]
     val padding = PaddingValues(
         start = if (wide) 36.dp else 16.dp,
         end = if (wide) 36.dp else 16.dp,
@@ -947,7 +949,13 @@ private fun ScheduleButton(onClick: () -> Unit) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ScheduleDrawer(theme: SessionTheme, todayIndex: Int, onClose: () -> Unit, modifier: Modifier) {
+private fun ScheduleDrawer(
+    theme: SessionTheme,
+    schedule: Schedule,
+    todayIndex: Int,
+    onClose: () -> Unit,
+    modifier: Modifier
+) {
     val insets = WindowInsets.safeDrawing.asPaddingValues()
     val uri = LocalUriHandler.current
     val divider = Color.White.copy(alpha = 0.06f)
@@ -992,22 +1000,28 @@ private fun ScheduleDrawer(theme: SessionTheme, todayIndex: Int, onClose: () -> 
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 28.dp, vertical = 20.dp)
         ) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .background(Color.White.copy(alpha = 0.025f), RoundedCornerShape(12.dp))
-                    .border(1.dp, Hairline, RoundedCornerShape(12.dp))
-                    .padding(17.dp)
-            ) {
-                MonoText("Daily", 9.5f, Color(0xFF8E8679), 0.2f)
-                Spacer(Modifier.height(6.dp))
-                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                    CssText("Nocturnal", 13f, TextPrimary, Sans)
-                    CssText("00:00 — 07:00", 11f, Color(0xFF8E8679), MonoTech)
+            if (schedule.nocturnal.isNotEmpty()) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(Color.White.copy(alpha = 0.025f), RoundedCornerShape(12.dp))
+                        .border(1.dp, Hairline, RoundedCornerShape(12.dp))
+                        .padding(17.dp)
+                ) {
+                    MonoText("Daily", 9.5f, Color(0xFF8E8679), 0.2f)
+                    Spacer(Modifier.height(6.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        schedule.nocturnal.forEach {
+                            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                                CssText(it.label, 13f, TextPrimary, Sans, Modifier.weight(1f).padding(end = 12.dp))
+                                CssText(it.time, 11f, Color(0xFF8E8679), MonoTech)
+                            }
+                        }
+                    }
                 }
+                Spacer(Modifier.height(16.dp))
             }
-            Spacer(Modifier.height(16.dp))
-            WeeklySchedule.forEachIndexed { index, day ->
+            schedule.days.forEachIndexed { index, day ->
                 val today = index == todayIndex
                 if (index > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(divider))
                 Column(Modifier.padding(vertical = 12.dp)) {
@@ -1059,7 +1073,7 @@ private fun ScheduleRow(show: Show, today: Boolean, theme: SessionTheme) {
             .padding(horizontal = 10.dp, vertical = 6.dp),
         Arrangement.SpaceBetween, Alignment.CenterVertically
     ) {
-        CssText(show.title, 13f, TextPrimary, Sans)
+        CssText(show.title, 13f, TextPrimary, Sans, Modifier.weight(1f).padding(end = 12.dp))
         CssText(show.time, 11f, Color(0xFF7F776B), MonoTech)
     }
 }
@@ -1168,7 +1182,7 @@ private fun rememberArtwork(url: String?): ImageBitmap? {
     return artwork
 }
 
-private fun <T> httpGet(url: String, read: (java.io.InputStream) -> T?): T? {
+internal fun <T> httpGet(url: String, read: (java.io.InputStream) -> T?): T? {
     var connection: HttpURLConnection? = null
     return try {
         connection = (URL(url).openConnection() as HttpURLConnection).apply {
