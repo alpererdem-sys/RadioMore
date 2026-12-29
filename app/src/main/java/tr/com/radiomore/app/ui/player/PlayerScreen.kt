@@ -141,8 +141,11 @@ import kotlin.math.roundToInt
 /** Web player ile aynı üç görsel durum. */
 enum class PlaybackVisual { Ready, Connecting, Playing }
 
+private const val ALBUM_ATTEMPTS = 6
+private const val ALBUM_RETRY_MS = 3_000L
 private const val INSTAGRAM_URL = "https://www.instagram.com/radiomore.com.tr/"
 private const val MAIL_URL = "mailto:info@radiomore.com.tr"
+private const val PRIVACY_URL = "https://radiomore.com.tr/gizlilik.html"
 private const val CONNECT_HINT_DELAY_MS = 25_000L
 private const val CONNECT_HINT =
     "Bağlantı kuruluyor, biraz daha bekleyebilir veya durdurup tekrar Play’e basabilirsiniz."
@@ -1036,6 +1039,7 @@ private fun ScheduleDrawer(theme: SessionTheme, todayIndex: Int, onClose: () -> 
                 DrawerLink("Instagram · @radiomore.com.tr") { runCatching { uri.openUri(INSTAGRAM_URL) } }
                 DrawerLink("info@radiomore.com.tr") { runCatching { uri.openUri(MAIL_URL) } }
             }
+            DrawerLink("Privacy Policy") { runCatching { uri.openUri(PRIVACY_URL) } }
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
                 MonoText("Istanbul · TRT (UTC+3)", 9f, Color(0xFF6A6359), 0.18f)
                 MonoText("320 kbps · Hi-Fi", 9f, Color(0xFF6A6359), 0.18f)
@@ -1121,7 +1125,7 @@ private fun CssText(
 
 /**
  * Oynatma servisi albüm adını taşımadığı için web player'ın kullandığı adresten,
- * yalnızca parça değiştiğinde bir kez okunur.
+ * yalnızca parça değiştiğinde okunur.
  */
 @Composable
 private fun rememberAlbum(title: String, artist: String): String {
@@ -1129,12 +1133,25 @@ private fun rememberAlbum(title: String, artist: String): String {
     LaunchedEffect(title, artist) {
         album = ""
         if (title == RadioPlaybackService.DEFAULT_TITLE) return@LaunchedEffect
-        album = withContext(Dispatchers.IO) {
-            httpGet(RadioPlaybackService.NOW_PLAYING_URL) { stream ->
-                val song = JSONObject(stream.bufferedReader().readText())
-                    .optJSONObject("now_playing")?.optJSONObject("song")
-                song?.takeIf { it.optString("title").trim() == title }?.optString("album")?.trim()
-            }.orEmpty()
+        // Parça adı yayının içinden geldiği için sunucu bilgisi birkaç saniye geç yetişebilir.
+        repeat(ALBUM_ATTEMPTS) {
+            val found = withContext(Dispatchers.IO) {
+                httpGet(RadioPlaybackService.NOW_PLAYING_URL) { stream ->
+                    val json = JSONObject(stream.bufferedReader().readText())
+                    val history = json.optJSONArray("song_history")
+                    val entries = listOf(json.optJSONObject("now_playing")) +
+                        (0 until (history?.length() ?: 0)).map { history?.optJSONObject(it) }
+                    entries.firstNotNullOfOrNull { entry ->
+                        entry?.optJSONObject("song")
+                            ?.takeIf { it.optString("title").trim().equals(title, ignoreCase = true) }
+                    }?.optString("album")?.trim()
+                }
+            }
+            if (found != null) {
+                album = found
+                return@LaunchedEffect
+            }
+            delay(ALBUM_RETRY_MS)
         }
     }
     return album

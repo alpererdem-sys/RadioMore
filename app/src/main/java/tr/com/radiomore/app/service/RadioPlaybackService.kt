@@ -10,17 +10,20 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Metadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.extractor.metadata.icy.IcyInfo
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
@@ -58,6 +61,14 @@ class RadioPlaybackService : MediaLibraryService() {
     private var currentArtworkUri: Uri? = null
     private var currentPlaylist: String = ""
 
+    /** Yayının içinden gelen son "Sanatçı - Şarkı" metni; duyulan sesle aynı andadır. */
+    private var streamTitle: String = ""
+    private var metadataRetries = 0
+
+    private var wasAudible = false
+    /** Sesin kesildiği an (elapsedRealtime); kesinti yoksa 0. */
+    private var interruptedAt = 0L
+
     companion object {
         const val STREAM_MP3_URL = "https://radio.radiomore.com.tr/listen/radio_more/radio.mp3"
         const val NOW_PLAYING_URL = "https://radio.radiomore.com.tr/api/nowplaying/radio_more"
@@ -69,6 +80,9 @@ class RadioPlaybackService : MediaLibraryService() {
         private const val LIVE_MEDIA_ID = "radiomore_live_stream"
         private const val POLLING_INTERVAL_SECONDS = 12L
         private const val MAX_RECONNECT_DELAY_MS = 30_000L
+        private const val STALE_AFTER_MS = 3_000L
+        private const val METADATA_RETRY_DELAY_MS = 2_000L
+        private const val MAX_METADATA_RETRIES = 8
 
         private val MASKED_KEYWORDS = listOf(
             "intro",
@@ -99,6 +113,7 @@ class RadioPlaybackService : MediaLibraryService() {
         try {
             val resume = shouldResumeOnReconnect || exoPlayer.playWhenReady
             exoPlayer.stop()
+            streamTitle = ""
             exoPlayer.setMediaItem(buildLiveMediaItem())
             exoPlayer.prepare()
             exoPlayer.playWhenReady = resume
@@ -106,6 +121,10 @@ class RadioPlaybackService : MediaLibraryService() {
             isReconnecting = false
             scheduleReconnect(immediate = false)
         }
+    }
+
+    private val metadataRetryRunnable = Runnable {
+        pollingExecutor?.execute { fetchNowPlaying() }
     }
 
     private val libraryCallback = object : MediaLibrarySession.Callback {
@@ -192,6 +211,22 @@ class RadioPlaybackService : MediaLibraryService() {
                             shouldResumeOnReconnect = false
                             isReconnecting = false
                             mainHandler.removeCallbacks(reconnectRunnable)
+                        }
+                        trackInterruption()
+                    }
+
+                    override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+                        trackInterruption()
+                    }
+
+                    // Oynatıcı burada öğedeki varsayılan metni yayar; hemen ardından gerçek bilgi gönderilir.
+                    override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                        mainHandler.post { notifyMetadataChanged() }
+                    }
+
+                    override fun onMetadata(metadata: Metadata) {
+                        for (i in 0 until metadata.length()) {
+                            (metadata.get(i) as? IcyInfo)?.title?.let { onStreamTitle(it.trim()) }
                         }
                     }
 
@@ -309,6 +344,56 @@ class RadioPlaybackService : MediaLibraryService() {
         connectivityManager = null
     }
 
+    /** Arama veya duraklatma sonrası, bellekteki eski ses yerine canlı yayına dönülür. */
+    private fun trackInterruption() {
+        val exoPlayer = player ?: return
+        val audible = exoPlayer.playWhenReady &&
+            exoPlayer.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        if (audible == wasAudible) return
+        wasAudible = audible
+        if (!audible) {
+            interruptedAt = SystemClock.elapsedRealtime()
+            return
+        }
+        val stale = isInterruptionStale()
+        interruptedAt = 0L
+        if (stale && isNetworkAvailable) {
+            streamTitle = ""
+            exoPlayer.setMediaItem(buildLiveMediaItem())
+            exoPlayer.prepare()
+            requestNowPlaying()
+        }
+    }
+
+    private fun isInterruptionStale() = interruptedAt != 0L &&
+        SystemClock.elapsedRealtime() - interruptedAt >= STALE_AFTER_MS
+
+    private fun onStreamTitle(raw: String) {
+        if (raw == streamTitle) return
+        streamTitle = raw
+        if (raw.isNotBlank() && !matchesStreamTitle(currentArtist, currentTitle)) {
+            val artist = raw.substringBefore(" - ", "").trim()
+            val title = raw.substringAfter(" - ").trim()
+            val isMasked = isMaskedTrack(title, artist, raw, "")
+            updateMetadataIfChanged(
+                title = if (isMasked || title.isBlank()) DEFAULT_TITLE else title,
+                artist = if (isMasked || artist.isBlank()) DEFAULT_ARTIST else artist,
+                artworkUri = null,
+                playlist = currentPlaylist
+            )
+        }
+        requestNowPlaying()
+    }
+
+    private fun matchesStreamTitle(artist: String, title: String) =
+        streamTitle.equals("$artist - $title", ignoreCase = true)
+
+    private fun requestNowPlaying() {
+        metadataRetries = 0
+        mainHandler.removeCallbacks(metadataRetryRunnable)
+        metadataRetryRunnable.run()
+    }
+
     private fun scheduleReconnect(immediate: Boolean) {
         if (!isNetworkAvailable) return
         if (isReconnecting && !immediate) return
@@ -350,33 +435,62 @@ class RadioPlaybackService : MediaLibraryService() {
 
             val body = connection.inputStream.bufferedReader().use { it.readText() }
             val json = JSONObject(body)
-            val nowPlaying = json.optJSONObject("now_playing") ?: return
-            val song = nowPlaying.optJSONObject("song") ?: return
-
-            val rawTitle = song.optString("title", "").trim()
-            val rawArtist = song.optString("artist", "").trim()
-            val rawText = song.optString("text", "").trim()
-            val rawArt = song.optString("art", "").trim()
-            val rawPlaylist = nowPlaying.optString("playlist", "").trim()
-
-            val isMasked = isMaskedTrack(rawTitle, rawArtist, rawText, rawPlaylist)
-
-            val nextTitle = if (isMasked || rawTitle.isBlank()) DEFAULT_TITLE else rawTitle
-            val nextArtist = if (isMasked || rawArtist.isBlank()) DEFAULT_ARTIST else rawArtist
-            val nextArtUri = if (isMasked || rawArt.isBlank()) null else Uri.parse(rawArt)
-
-            mainHandler.post {
-                updateMetadataIfChanged(
-                    title = nextTitle,
-                    artist = nextArtist,
-                    artworkUri = nextArtUri,
-                    playlist = rawPlaylist
-                )
-            }
+            val nowPlaying = parseTrack(json.optJSONObject("now_playing")) ?: return
+            // Ses canlıdan birkaç saniye geride olabilir; duyulan şarkı geçmiş listesinde de aranır.
+            val history = json.optJSONArray("song_history")
+            val tracks = listOf(nowPlaying) +
+                (0 until (history?.length() ?: 0)).mapNotNull { parseTrack(history?.optJSONObject(it)) }
+            mainHandler.post { applyNowPlaying(tracks) }
         } catch (_: Exception) {
         } finally {
             connection?.disconnect()
         }
+    }
+
+    private class Track(
+        val title: String,
+        val artist: String,
+        val text: String,
+        val art: String,
+        val playlist: String
+    )
+
+    private fun parseTrack(entry: JSONObject?): Track? {
+        val song = entry?.optJSONObject("song") ?: return null
+        return Track(
+            title = song.optString("title", "").trim(),
+            artist = song.optString("artist", "").trim(),
+            text = song.optString("text", "").trim(),
+            art = song.optString("art", "").trim(),
+            playlist = entry.optString("playlist", "").trim()
+        )
+    }
+
+    /** [tracks]: ilk öğe sunucuda çalan şarkı, devamı geçmiş. */
+    private fun applyNowPlaying(tracks: List<Track>) {
+        // Uzun kesintide ekranda canlı bilgi kalır, çünkü devam edince canlıya dönülür.
+        val followStream = streamTitle.isNotBlank() && !isInterruptionStale()
+        val track = if (followStream) {
+            tracks.firstOrNull { matchesStreamTitle(it.artist, it.title) }
+        } else {
+            tracks.first()
+        }
+        if (track == null) {
+            // Sunucu bilgisi henüz sese yetişmedi; ad yayından gösterildi, kapak için yeniden sorulur.
+            if (metadataRetries < MAX_METADATA_RETRIES) {
+                metadataRetries++
+                mainHandler.removeCallbacks(metadataRetryRunnable)
+                mainHandler.postDelayed(metadataRetryRunnable, METADATA_RETRY_DELAY_MS)
+            }
+            return
+        }
+        val isMasked = isMaskedTrack(track.title, track.artist, track.text, track.playlist)
+        updateMetadataIfChanged(
+            title = if (isMasked || track.title.isBlank()) DEFAULT_TITLE else track.title,
+            artist = if (isMasked || track.artist.isBlank()) DEFAULT_ARTIST else track.artist,
+            artworkUri = if (isMasked || track.art.isBlank()) null else Uri.parse(track.art),
+            playlist = track.playlist
+        )
     }
 
     private fun isMaskedTrack(
@@ -406,7 +520,10 @@ class RadioPlaybackService : MediaLibraryService() {
         currentArtist = artist
         currentArtworkUri = artworkUri
         currentPlaylist = playlist
+        notifyMetadataChanged()
+    }
 
+    private fun notifyMetadataChanged() {
         val meta = buildMediaMetadata()
         sessionListeners.forEach { it.onMediaMetadataChanged(meta) }
     }
